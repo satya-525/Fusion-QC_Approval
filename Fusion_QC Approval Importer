@@ -1,0 +1,332 @@
+/**
+ * GURUNANDA QC HOLD REPORT IMPORTER
+ * ---------------------------------------------------------------
+ * Pulls the LATEST "Gurunanda Daily with snapshot" email from
+ * WHSreports@fusiontransport.com, grabs only the
+ * "QC HOLD REPORT WITH PO DETAILS.csv" attachment, collapses it
+ * to one row per ORDERID + ITEM + LOTNUMBER (summed quantity), and
+ * merges it into a "QC Hold Report" sheet with a QC Approval dropdown.
+ *
+ * When a row's QC Approval is set to "Approved" (via the dropdown,
+ * in the sheet UI), it is automatically moved to a "QC Approved"
+ * sheet in the same spreadsheet.
+ *
+ * SETUP (one-time):
+ *   1. Paste this into an Apps Script project bound to (or with
+ *      access to) your target spreadsheet.
+ *   2. CONFIG below is already filled in with your Drive folder
+ *      and Spreadsheet IDs — adjust if needed.
+ *   3. Run `installDailyTrigger` once from the editor (it will ask
+ *      for Gmail / Drive / Sheets authorization).
+ *   4. Done. `processDailyReports` runs daily; the onEdit() function
+ *      below fires automatically whenever you change a QC Approval
+ *      dropdown — no extra setup needed for that part, AS LONG AS
+ *      this script is bound to the target spreadsheet (see note on
+ *      onEdit() below if it's a standalone script instead).
+ * ---------------------------------------------------------------
+ */
+
+const CONFIG = {
+  // Gmail search — matches the daily report email
+  SEARCH_QUERY: 'from:WHSreports@fusiontransport.com subject:"Gurunanda Daily with snapshot" has:attachment',
+
+  // Only this attachment is pulled — other attachments on the email are ignored
+  ATTACHMENT_PATTERN: /QC HOLD REPORT WITH PO DETAILS\.csv$/i,
+
+  // Drive folder where the latest raw CSV is archived (dated subfolders)
+  // "QC Testing" folder
+  DRIVE_FOLDER_ID: '10ThvQls_Ud_C8CEcuFeFeYAY5dy77rmo',
+
+  // Spreadsheet the parsed data gets written into
+  SPREADSHEET_ID: '131xUYjGtzR17JElSBPsQL66wVsQpEyme4SUuS59aOls',
+
+  MAIN_SHEET_NAME: 'QC Hold Report',
+  APPROVED_SHEET_NAME: 'QC Approved',
+
+  QC_APPROVAL_OPTIONS: ['QC Hold', 'Approved', 'In-Progress'],
+};
+
+// Column layout used by both sheets: 1-indexed
+const COL = { ORDERID: 1, PO: 2, ITEM: 3, DESCR: 4, LOTNUMBER: 5, QUANTITY: 6, STATUS: 7, COMMENTS: 8 };
+const HEADER = ['ORDERID', 'PO', 'ITEM', 'DESCR', 'LOTNUMBER', 'QUANTITY', 'STATUS', 'COMMENTS'];
+
+// Composite key spans ORDERID..QUANTITY (columns 1-6) — every data column
+// except STATUS and COMMENTS. A row is only treated as a duplicate if
+// ORDERID, PO, ITEM, DESCR, LOTNUMBER, and QUANTITY all match exactly.
+// STATUS is deliberately excluded, so it doesn't matter whether the
+// matching line currently sits in QC Hold Report as "QC Hold",
+// "In-Progress", or "Approved" — or in the QC Approved sheet.
+const KEY_START_COL = COL.ORDERID;
+const KEY_WIDTH = COL.QUANTITY - COL.ORDERID + 1;
+
+/**
+ * Main entry point — call this from a time-driven trigger.
+ * Always pulls only the single most recent matching email/attachment.
+ */
+function processDailyReports() {
+  const message = getLatestReportMessage_();
+  if (!message) {
+    Logger.log('No matching report email found.');
+    return;
+  }
+
+  const attachment = getMatchingAttachment_(message);
+  if (!attachment) {
+    Logger.log('Latest email found, but no QC Hold Report attachment on it.');
+    return;
+  }
+
+  archiveAttachment_(attachment, message.getDate());
+
+  const rows = Utilities.parseCsv(attachment.getDataAsString());
+  const grouped = groupByOrderItemLot_(rows);
+
+  const ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+  const mainSheet = getOrCreateSheet_(ss, CONFIG.MAIN_SHEET_NAME);
+  const approvedSheet = getOrCreateSheet_(ss, CONFIG.APPROVED_SHEET_NAME);
+
+  mergeIntoMainSheet_(mainSheet, approvedSheet, grouped);
+  Logger.log(`Merged ${Object.keys(grouped).length} order/item/lot rows from "${attachment.getName()}".`);
+}
+
+/**
+ * Finds the most recent Gmail message matching SEARCH_QUERY.
+ */
+function getLatestReportMessage_() {
+  const threads = GmailApp.search(CONFIG.SEARCH_QUERY, 0, 1); // newest thread only
+  if (threads.length === 0) return null;
+  const messages = threads[0].getMessages();
+  return messages[messages.length - 1]; // newest message in that thread
+}
+
+/**
+ * Returns the attachment matching ATTACHMENT_PATTERN, or null.
+ */
+function getMatchingAttachment_(message) {
+  const attachments = message.getAttachments({ includeInlineImages: false, includeAttachments: true });
+  return attachments.find(a => CONFIG.ATTACHMENT_PATTERN.test(a.getName())) || null;
+}
+
+/**
+ * Archives the attachment to a dated Drive subfolder (skips if already saved).
+ */
+function archiveAttachment_(attachment, receivedDate) {
+  const rootFolder = DriveApp.getFolderById(CONFIG.DRIVE_FOLDER_ID);
+  const folderName = Utilities.formatDate(receivedDate, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const existingFolders = rootFolder.getFoldersByName(folderName);
+  const dateFolder = existingFolders.hasNext() ? existingFolders.next() : rootFolder.createFolder(folderName);
+
+  const existingFiles = dateFolder.getFilesByName(attachment.getName());
+  if (existingFiles.hasNext()) return; // already archived, avoid duplicates
+  dateFolder.createFile(attachment).setName(attachment.getName());
+}
+
+/**
+ * Parses CSV rows and collapses multiple lines per ORDERID + ITEM + LOTNUMBER
+ * into a single row, summing QUANTITY.
+ */
+function groupByOrderItemLot_(rows) {
+  if (rows.length === 0) return {};
+  const header = rows[0].map(h => h.trim().toUpperCase());
+  const idx = {
+    order: header.indexOf('ORDERID'),
+    po: header.indexOf('PO'),
+    item: header.indexOf('ITEM'),
+    descr: header.indexOf('DESCR'),
+    lot: header.indexOf('LOTNUMBER'),
+    qty: header.indexOf('QUANTITY'),
+  };
+
+  const grouped = {};
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.length <= 1) continue; // skip blank trailing lines
+    const orderId = r[idx.order];
+    const po = r[idx.po];
+    const item = r[idx.item];
+    const descr = r[idx.descr];
+    const lot = r[idx.lot];
+    const qty = Number(r[idx.qty]) || 0;
+    const key = `${orderId}||${item}||${lot}`;
+
+    if (!grouped[key]) {
+      grouped[key] = { orderId, po, item, descr, lot, qty: 0 };
+    }
+    grouped[key].qty += qty;
+  }
+  return grouped;
+}
+
+/**
+ * Merges grouped order/item/lot rows into the main sheet:
+ *  - builds a full-line key (Order/PO/Item/Descr/Lot/Qty) for every
+ *    existing row in BOTH the main sheet and the Approved sheet
+ *  - a grouped row is skipped entirely if that exact line already
+ *    exists anywhere (regardless of its Status — QC Hold, In-Progress,
+ *    or Approved all count), since this is a recurring report and the
+ *    same line can keep showing up until it's actually released
+ *  - only genuinely new lines (new item/lot, or an existing item/lot
+ *    whose quantity has changed) get appended, defaulted to "QC Hold"
+ */
+function mergeIntoMainSheet_(mainSheet, approvedSheet, grouped) {
+  const existingKeys = new Set([
+    ...readKeySet_(mainSheet),
+    ...readKeySet_(approvedSheet),
+  ]);
+
+  const newRows = [];
+
+  Object.values(grouped).forEach(({ orderId, po, item, descr, lot, qty }) => {
+    const key = lineKey_(orderId, po, item, descr, lot, qty);
+    if (existingKeys.has(key)) return; // exact line already on file — skip, don't duplicate
+
+    newRows.push([orderId, po, item, descr, lot, qty, 'QC Hold', '']);
+    existingKeys.add(key); // guard against duplicates within the same import batch
+  });
+
+  if (newRows.length > 0) {
+    const startRow = mainSheet.getLastRow() + 1;
+    mainSheet.getRange(startRow, 1, newRows.length, HEADER.length).setValues(newRows);
+    applyQcApprovalValidation_(mainSheet.getRange(startRow, COL.STATUS, newRows.length, 1));
+  }
+}
+
+/**
+ * Builds the composite dedup key: ORDERID||PO||ITEM||DESCR||LOTNUMBER||QUANTITY.
+ * QUANTITY is normalized through Number() so "5" and 5 and "5.0" all match.
+ */
+function lineKey_(orderId, po, item, descr, lot, qty) {
+  return [orderId, po, item, descr, lot, Number(qty) || 0]
+    .map(v => (v === null || v === undefined ? '' : v.toString().trim()))
+    .join('||');
+}
+
+/**
+ * Reads the full-line (Order/PO/Item/Descr/Lot/Qty) keys from a sheet's
+ * data rows into a Set — used to check for duplicates regardless of Status.
+ */
+function readKeySet_(sheet) {
+  const keys = new Set();
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return keys;
+  const values = sheet.getRange(2, KEY_START_COL, lastRow - 1, KEY_WIDTH).getValues();
+  values.forEach(r => {
+    const [orderId, po, item, descr, lot, qty] = r;
+    keys.add(lineKey_(orderId, po, item, descr, lot, qty));
+  });
+  return keys;
+}
+
+/**
+ * Gets (or creates) a sheet with the standard header.
+ */
+function getOrCreateSheet_(ss, name) {
+  let sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    sheet.appendRow(HEADER);
+    sheet.setFrozenRows(1);
+    if (name === CONFIG.MAIN_SHEET_NAME) formatMainSheetHeader_(sheet);
+  }
+  return sheet;
+}
+
+/**
+ * Formats the header row (row 1) of the QC Hold Report sheet: blue
+ * background, all borders, left-aligned text.
+ */
+function formatMainSheetHeader_(sheet) {
+  const headerRange = sheet.getRange(1, 1, 1, HEADER.length);
+  headerRange.setBackground('#4a86e8');
+  headerRange.setBorder(true, true, true, true, true, true);
+  headerRange.setHorizontalAlignment('left');
+}
+
+/**
+ * Run this ONCE manually if the "QC Hold Report" sheet already exists
+ * with an unformatted header row (e.g. before this formatting was added).
+ */
+function formatExistingMainSheetHeader() {
+  const ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+  const mainSheet = getOrCreateSheet_(ss, CONFIG.MAIN_SHEET_NAME);
+  formatMainSheetHeader_(mainSheet);
+}
+
+/**
+ * Applies the QC Approval dropdown (data validation) to a range.
+ */
+function applyQcApprovalValidation_(range) {
+  const rule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(CONFIG.QC_APPROVAL_OPTIONS, true)
+    .setAllowInvalid(false)
+    .build();
+  range.setDataValidation(rule);
+}
+
+/**
+ * SIMPLE TRIGGER — fires automatically on any manual edit, but ONLY if
+ * this script is bound to the target spreadsheet (Extensions > Apps
+ * Script from within that sheet). If instead this is a standalone
+ * script project, a simple onEdit(e) will never fire for edits made in
+ * a spreadsheet it isn't bound to — in that case, replace this with an
+ * installable trigger instead:
+ *
+ *   function installEditTrigger() {
+ *     ScriptApp.newTrigger('handleStatusEdit')
+ *       .forSpreadsheet(CONFIG.SPREADSHEET_ID)
+ *       .onEdit()
+ *       .create();
+ *   }
+ *
+ * and rename the function below from onEdit to handleStatusEdit.
+ *
+ * When a row's Status cell in the main sheet is changed to "Approved",
+ * that row is moved to the Approved sheet.
+ */
+function onEdit(e) {
+  try {
+    const sheet = e.range.getSheet();
+    if (sheet.getName() !== CONFIG.MAIN_SHEET_NAME) return;
+    if (e.range.getColumn() !== COL.STATUS) return;
+    if (e.range.getRow() === 1) return; // header row
+    if (e.range.getNumRows() !== 1) return; // ignore multi-cell paste for safety
+
+    const newValue = e.range.getValue();
+    if (newValue !== 'Approved') return;
+
+    const ss = e.source;
+    const approvedSheet = getOrCreateSheet_(ss, CONFIG.APPROVED_SHEET_NAME);
+    const rowNum = e.range.getRow();
+    const rowValues = sheet.getRange(rowNum, 1, 1, HEADER.length).getValues()[0];
+
+    approvedSheet.appendRow(rowValues);
+    const newRow = approvedSheet.getLastRow();
+    const newRange = approvedSheet.getRange(newRow, 1, 1, HEADER.length);
+    newRange.setBackground('#ffffff'); // white — no highlight
+    newRange.setBorder(true, true, true, true, true, true); // all borders
+    newRange.setHorizontalAlignment('left');
+    sheet.deleteRow(rowNum);
+  } catch (err) {
+    Logger.log('onEdit error: ' + err);
+  }
+}
+
+/**
+ * Run this ONCE manually to set up the daily trigger (6 AM every day).
+ * Safe to re-run — it clears old triggers for this function first.
+ */
+function installDailyTrigger() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'processDailyReports') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+
+  ScriptApp.newTrigger('processDailyReports')
+    .timeBased()
+    .everyDays(1)
+    .atHour(6)
+    .create();
+
+  Logger.log('Daily trigger installed for processDailyReports (6 AM).');
+}
