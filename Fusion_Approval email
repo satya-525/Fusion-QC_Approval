@@ -1,0 +1,78 @@
+function sendQCHoldReport() {
+  const SHEET_ID = "131xUYjGtzR17JElSBPsQL66wVsQpEyme4SUuS59aOls";
+  const SHEET_NAME = "QC Hold Report";
+  const QC_EMAIL = "satyasri@gurunanda.com,nathan@gurunanda.com,ketan@gurunanda.com,tony@gurunanda.com,rocky@gurunanda.com,jeeva@gurunanda.com";
+
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  const data = sheet.getDataRange().getValues();
+
+  if (data.length <= 1) return;
+
+  // Header + first 20 rows
+  const rowsToSend = data.slice(0, 21);
+
+  // Direct link to the sheet tab
+  const sheetUrl = `${ss.getUrl()}#gid=${sheet.getSheetId()}`;
+
+  let html = `
+    <p>Hi QC Team,</p>
+
+    <p>
+      Please review the QC Hold Report and approve the lots listed below.
+    </p>
+
+    <p>
+      <a href="${sheetUrl}"
+         style="background:#1a73e8;
+                color:#ffffff;
+                padding:10px 16px;
+                text-decoration:none;
+                border-radius:4px;
+                font-weight:bold;">
+        📄 Open QC Hold Report
+      </a>
+    </p>
+
+    <p>
+      Or use this link:<br>
+      <a href="${sheetUrl}">${sheetUrl}</a>
+    </p>
+
+    <table border="1" cellpadding="5" cellspacing="0"
+           style="border-collapse:collapse;font-family:Arial;font-size:11px;">
+  `;
+
+  // Header
+  html += "<tr style='background:#d9ead3;font-weight:bold;'>";
+  rowsToSend[0].forEach(h => html += `<th>${h}</th>`);
+  html += "</tr>";
+
+  // Data
+  for (let i = 1; i < rowsToSend.length; i++) {
+    html += "<tr>";
+    rowsToSend[i].forEach(cell => html += `<td>${cell}</td>`);
+    html += "</tr>";
+  }
+
+  html += `
+    </table>
+
+    <br>
+
+    <p>
+      Please update <b>only the Status column</b> in the QC Hold Report.
+      Once a status is changed to <b>QC Approved</b>, the corresponding
+      lines will automatically move to the <b>QC Approved</b> sheet,
+      where Fusion will process and release the lots.
+    </p>
+
+    <p>Thank you.</p>
+  `;
+
+  MailApp.sendEmail({
+    to: QC_EMAIL,
+    subject: "Fusion Daily QC Hold Report - Approval Required",
+    htmlBody: html
+  });
+}
