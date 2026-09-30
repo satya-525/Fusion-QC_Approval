@@ -1,0 +1,975 @@
+/**
+ * Imports the latest "QC HOLD REPORT WITH PO DETAILS.xlsx" attachment from
+ * Warehouse Reports <WHSreports@fusiontransport.com>, keeps only
+ * ORDERID | PO | ITEM | DESCR | LOTNUMBER | QUANTITY | EXPIRATIONDATE,
+ * merges quantities so each ORDERID + ITEM + LOTNUMBER is unique,
+ * and saves the result as a Google Sheet in the target Drive folder.
+ *
+ * The script is designed to run automatically every day at approximately 6 AM.
+ *
+ * READING THE XLSX (important):
+ * The .xlsx attachment is parsed DIRECTLY (an .xlsx file is a ZIP of XML
+ * parts). We unzip it with Utilities.unzip and read the cells from the XML
+ * with XmlService. This is deliberate: converting the xlsx to a Google Sheet
+ * (the previous approach) corrupts text values that look numeric — e.g. the
+ * lot number "0052600E10" was being turned into scientific notation
+ * (5.26E+14) and the original could not be recovered. Reading the raw xlsx
+ * keeps every text cell exactly as stored, while date cells (stored as Excel
+ * serial numbers) are converted back to real dates here.
+ *
+ * SETUP:
+ * No advanced services are required anymore. (The old version needed the
+ * advanced "Drive API" service for the xlsx->Sheet conversion; that is no
+ * longer used for reading. It is harmless to leave enabled if already added.)
+ */
+
+const QC_TARGET_FOLDER_ID = '1gH46lMOjk4GoUMx5BhS-6wE3Ondh-d8d';
+const QC_SENDER_EMAIL = 'WHSreports@fusiontransport.com';
+const QC_ATTACHMENT_NAME = 'QC INVENTORY.xlsx';
+const QC_SHEET_NAME = 'QC HOLD REPORT WITH PO DETAILS';
+
+const QC_OUTPUT_COLUMNS = [
+  'ORDERID',
+  'PO',
+  'ITEM',
+  'DESCR',
+  'LOTNUMBER',
+  'QUANTITY',
+  'EXPIRATIONDATE'
+];
+
+// Output column positions (1-based), used for applying number formats.
+// Kept in sync with QC_OUTPUT_COLUMNS above.
+const QC_LOTNUMBER_COL = QC_OUTPUT_COLUMNS.indexOf('LOTNUMBER') + 1;
+const QC_QUANTITY_COL = QC_OUTPUT_COLUMNS.indexOf('QUANTITY') + 1;
+const QC_EXPIRATION_COL = QC_OUTPUT_COLUMNS.indexOf('EXPIRATIONDATE') + 1;
+
+// Excel spreadsheetml XML namespace, shared by all the parts we parse.
+const QC_XLSX_NS =
+  'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+
+/**
+ * Main import function.
+ */
+function importQcHoldReport() {
+  const attachment = getLatestQcAttachment_();
+
+  if (!attachment) {
+    Logger.log(
+      'No matching email/attachment found from ' + QC_SENDER_EMAIL
+    );
+    return;
+  }
+
+  Logger.log('Processing attachment: ' + attachment.getName());
+
+  // Read the xlsx attachment as a 2D array (strings, plus real Date objects
+  // for date cells). Same overall shape parseCsv used to return.
+  const rows = xlsxAttachmentToRows_(attachment);
+
+  if (!rows || rows.length === 0) {
+    Logger.log('Spreadsheet was empty.');
+    return;
+  }
+
+  // Normalize headers.
+  const headerRow = rows[0].map(function(h) {
+    return normalizeHeader_(h);
+  });
+
+  const colIndex = mapColumns_(headerRow);
+
+  // Validate all required columns were found.
+  const missing = QC_OUTPUT_COLUMNS.filter(function(column) {
+    return colIndex[column] === undefined;
+  });
+
+  if (missing.length > 0) {
+    throw new Error(
+      'Could not find expected columns in file: ' +
+      missing.join(', ') +
+      '. Found headers: ' +
+      rows[0].join(' | ')
+    );
+  }
+
+  /**
+   * Merge rows using:
+   *
+   * ORDERID + ITEM + LOTNUMBER
+   *
+   * Each unique combination becomes one output row.
+   */
+  const merged = {};
+  const order = [];
+
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+
+    // Skip completely blank rows.
+    if (
+      !r ||
+      r.length === 0 ||
+      r.every(function(c) {
+        return c === '';
+      })
+    ) {
+      continue;
+    }
+
+    const orderId = getCell_(r, colIndex.ORDERID);
+    const po = getCell_(r, colIndex.PO);
+    const item = getCell_(r, colIndex.ITEM);
+    const descr = getCell_(r, colIndex.DESCR);
+    const lot = getCell_(r, colIndex.LOTNUMBER);
+    const qtyRaw = getCell_(r, colIndex.QUANTITY);
+    const expRaw = getCell_(r, colIndex.EXPIRATIONDATE);
+
+    const qty = parseQuantity_(qtyRaw);
+    const exp = parseExpiration_(expRaw);
+
+    // Skip rows that contain no identifying information.
+    if (!orderId && !item && !lot) {
+      continue;
+    }
+
+    const key = orderId + '||' + item + '||' + lot;
+
+    if (merged[key]) {
+      // Add quantities together.
+      merged[key].QUANTITY += qty;
+
+      // Fill missing PO/DESCR from later rows if available.
+      if (!merged[key].PO && po) {
+        merged[key].PO = po;
+      }
+
+      if (!merged[key].DESCR && descr) {
+        merged[key].DESCR = descr;
+      }
+
+      // Fill missing expiration from later rows if available.
+      if (!merged[key].EXPIRATIONDATE && exp) {
+        merged[key].EXPIRATIONDATE = exp;
+      }
+    } else {
+      merged[key] = {
+        ORDERID: orderId,
+        PO: po,
+        ITEM: item,
+        DESCR: descr,
+        LOTNUMBER: lot,
+        QUANTITY: qty,
+        EXPIRATIONDATE: exp
+      };
+
+      order.push(key);
+    }
+  }
+
+  // Build final output.
+  const outRows = [QC_OUTPUT_COLUMNS];
+
+  order.forEach(function(key) {
+    const rec = merged[key];
+
+    outRows.push([
+      rec.ORDERID,
+      rec.PO,
+      rec.ITEM,
+      rec.DESCR,
+      rec.LOTNUMBER,
+      rec.QUANTITY,
+      rec.EXPIRATIONDATE
+    ]);
+  });
+
+  Logger.log(
+    'Found ' +
+    (outRows.length - 1) +
+    ' merged rows.'
+  );
+
+  saveAsSheetInFolder_(outRows);
+
+  Logger.log('QC Hold Report import completed successfully.');
+}
+
+/**
+ * Finds the most recent email from the QC sender with the exact
+ * target xlsx attachment.
+ *
+ * The search checks the latest 20 Gmail threads matching the sender
+ * and xlsx attachment criteria.
+ */
+function getLatestQcAttachment_() {
+  const query =
+    'from:"' +
+    QC_SENDER_EMAIL +
+    '" has:attachment filename:xlsx';
+
+  const threads = GmailApp.search(query, 0, 20);
+
+  let latestMessage = null;
+  let latestDate = null;
+
+  for (const thread of threads) {
+    const messages = thread.getMessages();
+
+    for (const msg of messages) {
+      const from = msg.getFrom();
+
+      // Make sure the message is actually from the expected sender.
+      if (
+        from.toLowerCase().indexOf(
+          QC_SENDER_EMAIL.toLowerCase()
+        ) === -1
+      ) {
+        continue;
+      }
+
+      const attachments = msg.getAttachments();
+
+      const matchingAttachment = attachments.find(function(a) {
+        return (
+          a.getName().toLowerCase() ===
+          QC_ATTACHMENT_NAME.toLowerCase()
+        );
+      });
+
+      if (!matchingAttachment) {
+        continue;
+      }
+
+      const messageDate = msg.getDate();
+
+      if (
+        !latestDate ||
+        messageDate.getTime() > latestDate.getTime()
+      ) {
+        latestDate = messageDate;
+        latestMessage = msg;
+      }
+    }
+  }
+
+  if (!latestMessage) {
+    return null;
+  }
+
+  // Find the exact attachment again on the latest message.
+  const match = latestMessage.getAttachments().find(function(a) {
+    return (
+      a.getName().toLowerCase() ===
+      QC_ATTACHMENT_NAME.toLowerCase()
+    );
+  });
+
+  return match || null;
+}
+
+/**
+ * Reads an xlsx attachment into a 2D array of cells WITHOUT converting it
+ * to a Google Sheet (that conversion corrupted text values such as
+ * "0052600E10").
+ *
+ * Text cells are returned as their exact strings. Date cells (stored in the
+ * xlsx as Excel serial numbers) are returned as real Date objects. All other
+ * numbers are returned as their string form, matching the old pipeline.
+ */
+function xlsxAttachmentToRows_(attachment) {
+  const zipBlob = attachment
+    .copyBlob()
+    .setContentType('application/zip');
+
+  const parts = Utilities.unzip(zipBlob);
+
+  // Index the zip entries by their internal path.
+  const partByName = {};
+  parts.forEach(function(p) {
+    partByName[p.getName()] = p;
+  });
+
+  const sharedStrings = parseSharedStrings_(
+    partByName['xl/sharedStrings.xml']
+  );
+
+  const dateStyleFlags = parseDateStyleFlags_(
+    partByName['xl/styles.xml']
+  );
+
+  // Use the first worksheet part (these exports contain a single sheet).
+  const sheetPart =
+    partByName['xl/worksheets/sheet1.xml'] ||
+    findFirstWorksheetPart_(partByName);
+
+  if (!sheetPart) {
+    throw new Error('No worksheet found inside the xlsx file.');
+  }
+
+  return parseWorksheet_(sheetPart, sharedStrings, dateStyleFlags);
+}
+
+/**
+ * Falls back to any xl/worksheets/sheetN.xml if sheet1.xml isn't present.
+ */
+function findFirstWorksheetPart_(partByName) {
+  const names = Object.keys(partByName)
+    .filter(function(n) {
+      return /^xl\/worksheets\/sheet\d+\.xml$/.test(n);
+    })
+    .sort();
+
+  return names.length ? partByName[names[0]] : null;
+}
+
+/**
+ * Parses xl/sharedStrings.xml into an index-addressable array of strings.
+ * Handles rich-text runs (<si><r><t>...) by concatenating their text.
+ */
+function parseSharedStrings_(part) {
+  const out = [];
+
+  if (!part) {
+    return out;
+  }
+
+  const root = XmlService
+    .parse(part.getDataAsString())
+    .getRootElement();
+
+  const ns = XmlService.getNamespace(QC_XLSX_NS);
+  const items = root.getChildren('si', ns);
+
+  for (let i = 0; i < items.length; i++) {
+    out.push(extractElementText_(items[i], ns));
+  }
+
+  return out;
+}
+
+/**
+ * Concatenates all <t> text within an element (covers both plain
+ * <si><t> and rich-text <si><r><t> shapes, and inline strings).
+ */
+function extractElementText_(el, ns) {
+  const directT = el.getChild('t', ns);
+
+  if (directT) {
+    return directT.getText();
+  }
+
+  let text = '';
+  const runs = el.getChildren('r', ns);
+
+  for (let i = 0; i < runs.length; i++) {
+    const t = runs[i].getChild('t', ns);
+
+    if (t) {
+      text += t.getText();
+    }
+  }
+
+  return text;
+}
+
+/**
+ * Reads xl/styles.xml and returns an array indexed by cell style index,
+ * where each entry is true when that style uses a date/time number format.
+ *
+ * This lets parseWorksheet_ tell a date serial apart from a plain number.
+ */
+function parseDateStyleFlags_(part) {
+  const flags = [];
+
+  if (!part) {
+    return flags;
+  }
+
+  const root = XmlService
+    .parse(part.getDataAsString())
+    .getRootElement();
+
+  const ns = XmlService.getNamespace(QC_XLSX_NS);
+
+  // Custom (numFmtId >= 164) formats: decide date-ness from the format code.
+  const customDateById = {};
+  const numFmts = root.getChild('numFmts', ns);
+
+  if (numFmts) {
+    const fmts = numFmts.getChildren('numFmt', ns);
+
+    for (let i = 0; i < fmts.length; i++) {
+      const id = parseInt(
+        fmts[i].getAttribute('numFmtId').getValue(),
+        10
+      );
+      const code = fmts[i].getAttribute('formatCode').getValue();
+      customDateById[id] = isDateFormatCode_(code);
+    }
+  }
+
+  // Built-in date/time format ids (Western set).
+  const builtinDateIds = {};
+  [14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47].forEach(function(n) {
+    builtinDateIds[n] = true;
+  });
+
+  const cellXfs = root.getChild('cellXfs', ns);
+
+  if (cellXfs) {
+    const xfs = cellXfs.getChildren('xf', ns);
+
+    for (let j = 0; j < xfs.length; j++) {
+      const attr = xfs[j].getAttribute('numFmtId');
+      const id = attr ? parseInt(attr.getValue(), 10) : 0;
+      flags[j] = !!(builtinDateIds[id] || customDateById[id]);
+    }
+  }
+
+  return flags;
+}
+
+/**
+ * Heuristic: does a number-format code represent a date/time?
+ * Strips bracket sections and quoted literals, then looks for date tokens.
+ */
+function isDateFormatCode_(code) {
+  if (!code) {
+    return false;
+  }
+
+  const stripped = code
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/"[^"]*"/g, '')
+    .toLowerCase();
+
+  // 'y' (year) or 'd' (day) strongly imply a date; 'mmm+' implies a month.
+  return /[dy]/.test(stripped) || /m{3,}/.test(stripped);
+}
+
+/**
+ * Parses a worksheet XML part into a dense 2D array. Cells are placed by
+ * their real column (from the cell reference like "F2"), so skipped/empty
+ * cells become '' rather than shifting later columns.
+ */
+function parseWorksheet_(part, sharedStrings, dateStyleFlags) {
+  const root = XmlService
+    .parse(part.getDataAsString())
+    .getRootElement();
+
+  const ns = XmlService.getNamespace(QC_XLSX_NS);
+  const sheetData = root.getChild('sheetData', ns);
+
+  const result = [];
+
+  if (!sheetData) {
+    return result;
+  }
+
+  const rowEls = sheetData.getChildren('row', ns);
+  const sparseRows = [];
+  let maxCols = 0;
+
+  for (let i = 0; i < rowEls.length; i++) {
+    const cellEls = rowEls[i].getChildren('c', ns);
+    const rowMap = {};
+
+    for (let k = 0; k < cellEls.length; k++) {
+      const c = cellEls[k];
+
+      const refAttr = c.getAttribute('r');
+      const colIdx = refAttr
+        ? colRefToIndex_(refAttr.getValue())
+        : k;
+
+      const typeAttr = c.getAttribute('t');
+      const type = typeAttr ? typeAttr.getValue() : '';
+
+      const styleAttr = c.getAttribute('s');
+      const styleIdx = styleAttr
+        ? parseInt(styleAttr.getValue(), 10)
+        : -1;
+
+      rowMap[colIdx] = readCellValue_(
+        c,
+        type,
+        styleIdx,
+        sharedStrings,
+        dateStyleFlags,
+        ns
+      );
+
+      if (colIdx + 1 > maxCols) {
+        maxCols = colIdx + 1;
+      }
+    }
+
+    sparseRows.push(rowMap);
+  }
+
+  for (let r = 0; r < sparseRows.length; r++) {
+    const arr = [];
+
+    for (let col = 0; col < maxCols; col++) {
+      const v = sparseRows[r][col];
+      arr.push(v === undefined ? '' : v);
+    }
+
+    result.push(arr);
+  }
+
+  return result;
+}
+
+/**
+ * Resolves a single cell's value based on its type and style.
+ * - shared string / inline string / formula string -> exact text
+ * - boolean -> 'TRUE' / 'FALSE'
+ * - date-styled number -> real Date object
+ * - any other number -> its string form (leading text preserved as-is)
+ */
+function readCellValue_(c, type, styleIdx, sharedStrings, dateStyleFlags, ns) {
+  if (type === 's') {
+    const v = c.getChild('v', ns);
+
+    if (!v) {
+      return '';
+    }
+
+    const idx = parseInt(v.getText(), 10);
+    return sharedStrings[idx] !== undefined ? sharedStrings[idx] : '';
+  }
+
+  if (type === 'inlineStr') {
+    const is = c.getChild('is', ns);
+    return is ? extractElementText_(is, ns) : '';
+  }
+
+  if (type === 'str') {
+    const v = c.getChild('v', ns);
+    return v ? v.getText() : '';
+  }
+
+  if (type === 'b') {
+    const v = c.getChild('v', ns);
+    return v && v.getText() === '1' ? 'TRUE' : 'FALSE';
+  }
+
+  // Number or date (no type attribute).
+  const v = c.getChild('v', ns);
+
+  if (!v) {
+    return '';
+  }
+
+  const raw = v.getText();
+
+  if (styleIdx >= 0 && dateStyleFlags[styleIdx]) {
+    return excelSerialToDate_(parseFloat(raw));
+  }
+
+  return raw;
+}
+
+/**
+ * Converts a cell reference column ("A", "AB", "F2") to a 0-based index.
+ */
+function colRefToIndex_(ref) {
+  const letters = ref.replace(/[0-9]+/g, '');
+  let idx = 0;
+
+  for (let i = 0; i < letters.length; i++) {
+    idx = idx * 26 + (letters.charCodeAt(i) - 64);
+  }
+
+  return idx - 1;
+}
+
+/**
+ * Converts an Excel serial date number to a JavaScript Date.
+ * Serial 25569 == 1970-01-01. The result is anchored to local noon so a
+ * timezone offset can never shift it to the previous/next day.
+ */
+function excelSerialToDate_(serial) {
+  if (isNaN(serial)) {
+    return '';
+  }
+
+  const wholeDays = Math.floor(serial);
+  const ms = Math.round((wholeDays - 25569) * 86400000);
+  const utc = new Date(ms);
+
+  return new Date(
+    utc.getUTCFullYear(),
+    utc.getUTCMonth(),
+    utc.getUTCDate(),
+    12,
+    0,
+    0
+  );
+}
+
+/**
+ * Safely gets and trims a cell. Date objects are returned untouched so the
+ * expiration parser can consume them; everything else is stringified/trimmed.
+ */
+function getCell_(row, index) {
+  if (
+    index === undefined ||
+    index === null ||
+    index >= row.length
+  ) {
+    return '';
+  }
+
+  const value = row[index];
+
+  if (value instanceof Date) {
+    return value;
+  }
+
+  return value
+    .toString()
+    .trim();
+}
+
+/**
+ * Converts a quantity such as:
+ *
+ * 1,250
+ * 1,250.50
+ * -25
+ * 25
+ *
+ * into a number.
+ */
+function parseQuantity_(value) {
+  if (!value) {
+    return 0;
+  }
+
+  const cleaned = value
+    .toString()
+    .trim()
+    .replace(/,/g, '')
+    .replace(/\$/g, '');
+
+  const number = parseFloat(cleaned);
+
+  return isNaN(number) ? 0 : number;
+}
+
+/**
+ * Normalizes an expiration value into a real Date object so the output
+ * column can carry a genuine date (formatted as a short date on write).
+ *
+ * The direct xlsx reader already returns date cells as Date objects; this
+ * also accepts date-like strings defensively. Whatever the input form, the
+ * date is rebuilt at local noon so a timezone offset can never shift the day.
+ *
+ * Returns '' when the value is empty or unparseable.
+ */
+function parseExpiration_(value) {
+  if (!value) {
+    return '';
+  }
+
+  const parsed = value instanceof Date ? value : new Date(value);
+
+  if (isNaN(parsed.getTime())) {
+    return '';
+  }
+
+  return new Date(
+    parsed.getFullYear(),
+    parsed.getMonth(),
+    parsed.getDate(),
+    12,
+    0,
+    0
+  );
+}
+
+/**
+ * Normalizes headers so variations such as:
+ *
+ * ORDER ID
+ * ORDER_ID
+ * Order-ID
+ *
+ * all become:
+ *
+ * ORDERID
+ */
+function normalizeHeader_(h) {
+  return h
+    .toString()
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_\-]+/g, '');
+}
+
+/**
+ * Maps possible header variations to the standard
+ * output column names.
+ */
+function mapColumns_(headerRow) {
+  const variants = {
+    ORDERID: [
+      'ORDERID',
+      'ORDER#',
+      'ORDERNUMBER',
+      'SALESORDER',
+      'SO'
+    ],
+
+    PO: [
+      'PO',
+      'PONUMBER',
+      'PURCHASEORDER'
+    ],
+
+    ITEM: [
+      'ITEM',
+      'ITEM#',
+      'SKU',
+      'ITEMNUMBER'
+    ],
+
+    DESCR: [
+      'DESCR',
+      'DESCRIPTION',
+      'ITEMDESCRIPTION'
+    ],
+
+    LOTNUMBER: [
+      'LOTNUMBER',
+      'LOT',
+      'LOT#',
+      'LOTNO'
+    ],
+
+    QUANTITY: [
+      'QUANTITY',
+      'QTY',
+      'QUANTITYONHOLD',
+      'QTYONHOLD'
+    ],
+
+    EXPIRATIONDATE: [
+      'EXPIRATIONDATE',
+      'EXPIRATION',
+      'EXPDATE',
+      'EXPIRY',
+      'EXPIRYDATE',
+      'EXP'
+    ]
+  };
+
+  const colIndex = {};
+
+  Object.keys(variants).forEach(function(standard) {
+    for (const variant of variants[standard]) {
+      const normalizedVariant = normalizeHeader_(variant);
+      const idx = headerRow.indexOf(normalizedVariant);
+
+      if (idx !== -1) {
+        colIndex[standard] = idx;
+        break;
+      }
+    }
+  });
+
+  return colIndex;
+}
+
+/**
+ * Saves the imported data as a Google Sheet in the target
+ * Drive folder.
+ *
+ * Any previous file with the same name is moved to trash first.
+ */
+function saveAsSheetInFolder_(data) {
+  const folder = DriveApp.getFolderById(
+    QC_TARGET_FOLDER_ID
+  );
+
+  // Remove previous versions with the same name.
+  const existing = folder.getFilesByName(
+    QC_SHEET_NAME
+  );
+
+  while (existing.hasNext()) {
+    const oldFile = existing.next();
+
+    Logger.log(
+      'Moving previous file to trash: ' +
+      oldFile.getName()
+    );
+
+    oldFile.setTrashed(true);
+  }
+
+  // Create the new spreadsheet.
+  const ss = SpreadsheetApp.create(
+    QC_SHEET_NAME
+  );
+
+  const sheet = ss.getSheets()[0];
+
+  sheet.setName('QC Hold');
+
+  // Force the LOTNUMBER column to plain text BEFORE writing values, so Sheets
+  // does not re-parse strings like "0052600E10" into scientific notation.
+  sheet
+    .getRange(1, QC_LOTNUMBER_COL, data.length, 1)
+    .setNumberFormat('@');
+
+  // Write all data at once.
+  sheet
+    .getRange(
+      1,
+      1,
+      data.length,
+      data[0].length
+    )
+    .setValues(data);
+
+  // Format header.
+  const headerRange = sheet.getRange(
+    1,
+    1,
+    1,
+    data[0].length
+  );
+
+  headerRange
+    .setFontWeight('bold')
+    .setBackground('#d9ead3');
+
+  // Freeze header row.
+  sheet.setFrozenRows(1);
+
+  // Auto resize columns.
+  sheet.autoResizeColumns(
+    1,
+    data[0].length
+  );
+
+  if (data.length > 1) {
+    // Keep quantity as a number.
+    sheet
+      .getRange(2, QC_QUANTITY_COL, data.length - 1, 1)
+      .setNumberFormat('#,##0.##');
+
+    // Keep expiration date as a short date (e.g. 5/1/2028).
+    sheet
+      .getRange(2, QC_EXPIRATION_COL, data.length - 1, 1)
+      .setNumberFormat('M/d/yyyy');
+  }
+
+  // Move spreadsheet from My Drive root into target folder.
+  const file = DriveApp.getFileById(
+    ss.getId()
+  );
+
+  folder.addFile(file);
+
+  try {
+    DriveApp
+      .getRootFolder()
+      .removeFile(file);
+  } catch (e) {
+    // In newer Drive behavior, the file may already have
+    // been removed from the root. This is harmless.
+    Logger.log(
+      'Could not remove file from root: ' +
+      e.message
+    );
+  }
+
+  Logger.log(
+    'Replaced: ' +
+    QC_SHEET_NAME +
+    ' (' +
+    (data.length - 1) +
+    ' merged rows) in folder ' +
+    QC_TARGET_FOLDER_ID
+  );
+}
+
+/**
+ * Creates the daily 6 AM trigger.
+ *
+ * IMPORTANT:
+ * Run this function ONCE manually from Apps Script.
+ *
+ * It first deletes any existing triggers for
+ * importQcHoldReport so duplicate daily runs are prevented.
+ */
+function createQcHoldDailyTrigger() {
+  // Delete existing triggers for the import function.
+  const triggers =
+    ScriptApp.getProjectTriggers();
+
+  triggers.forEach(function(trigger) {
+    if (
+      trigger.getHandlerFunction() ===
+      'importQcHoldReport'
+    ) {
+      ScriptApp.deleteTrigger(trigger);
+
+      Logger.log(
+        'Deleted existing QC Hold Report trigger.'
+      );
+    }
+  });
+
+  // Create a new daily trigger at approximately 6 AM.
+  ScriptApp.newTrigger(
+    'importQcHoldReport'
+  )
+    .timeBased()
+    .everyDays(1)
+    .atHour(6)
+    .create();
+
+  Logger.log(
+    'QC Hold Report scheduled to run daily at approximately 6 AM.'
+  );
+
+  Logger.log(
+    'Current script timezone: ' +
+    Session.getScriptTimeZone()
+  );
+}
+
+/**
+ * Optional utility function.
+ *
+ * Run this if you ever want to remove the automatic
+ * QC Hold Report schedule.
+ */
+function deleteQcHoldDailyTrigger() {
+  const triggers =
+    ScriptApp.getProjectTriggers();
+
+  let deleted = 0;
+
+  triggers.forEach(function(trigger) {
+    if (
+      trigger.getHandlerFunction() ===
+      'importQcHoldReport'
+    ) {
+      ScriptApp.deleteTrigger(trigger);
+      deleted++;
+    }
+  });
+
+  Logger.log(
+    'Deleted ' +
+    deleted +
+    ' QC Hold Report trigger(s).'
+  );
+}
